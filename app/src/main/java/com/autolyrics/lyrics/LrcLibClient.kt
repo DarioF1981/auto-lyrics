@@ -3,6 +3,7 @@ package com.autolyrics.lyrics
 import com.google.gson.Gson
 import com.google.gson.annotations.SerializedName
 import com.google.gson.reflect.TypeToken
+import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -24,7 +25,7 @@ object LrcLibClient {
         @SerializedName("trackName") val trackName: String?,
         @SerializedName("artistName") val artistName: String?,
         @SerializedName("albumName") val albumName: String?,
-        @SerializedName("duration") val duration: Int?,
+        @SerializedName("duration") val duration: Double?,
         @SerializedName("instrumental") val instrumental: Boolean?,
         @SerializedName("plainLyrics") val plainLyrics: String?,
         @SerializedName("syncedLyrics") val syncedLyrics: String?
@@ -75,6 +76,45 @@ object LrcLibClient {
         return kotlin.math.abs(result.duration - durationSec) <= 10
     }
 
+    /**
+     * Looser lookup, used when [getLyrics] found nothing synced: tries simplified titles, then a
+     * free-text search. Results must match the title. When the recording has a different length the
+     * timings would be wrong, so only its plain text is used.
+     */
+    fun searchLoosely(variants: List<Pair<String, String>>, durationSec: Int): LrcLibResponse? {
+        var plain: LrcLibResponse? = null
+
+        fun pick(results: List<LrcLibResponse>, title: String, artist: String): LrcLibResponse? {
+            val matching = results.filter { matches(it, title, artist) }
+            matching.firstOrNull { !it.syncedLyrics.isNullOrBlank() && withinDuration(it, durationSec) }
+                ?.let { return it }
+            if (plain == null) {
+                plain = matching.firstOrNull { !it.plainLyrics.isNullOrBlank() }
+                    ?.copy(syncedLyrics = null)
+            }
+            return null
+        }
+
+        for ((title, artist) in variants) {
+            pick(searchAll(title, artist), title, artist)?.let { return it }
+        }
+        for ((title, artist) in variants.takeLast(2)) {
+            pick(searchFree("$title $artist".trim()), title, artist)?.let { return it }
+        }
+        return plain
+    }
+
+    private fun matches(result: LrcLibResponse, title: String, artist: String): Boolean {
+        val wantedTitle = MetadataCleaner.normalize(MetadataCleaner.simplifyTitle(title))
+        val foundTitle = MetadataCleaner.normalize(MetadataCleaner.simplifyTitle(result.trackName ?: ""))
+        if (wantedTitle.isBlank() || wantedTitle != foundTitle) return false
+
+        val wantedArtist = MetadataCleaner.normalize(MetadataCleaner.firstArtist(artist))
+        val foundArtist = MetadataCleaner.normalize(result.artistName ?: "")
+        return wantedArtist.isBlank() || foundArtist.contains(wantedArtist) ||
+            (foundArtist.isNotBlank() && wantedArtist.contains(foundArtist))
+    }
+
     private fun getExact(
         trackName: String,
         artistName: String,
@@ -103,6 +143,14 @@ object LrcLibClient {
         }
     }
 
+    private fun searchFree(query: String): List<LrcLibResponse> {
+        return runSearch(
+            "$BASE_URL/search".toHttpUrl().newBuilder()
+                .addQueryParameter("q", query)
+                .build()
+        )
+    }
+
     private fun searchAll(trackName: String, artistName: String): List<LrcLibResponse> {
         val urlBuilder = "$BASE_URL/search".toHttpUrl().newBuilder()
             .addQueryParameter("track_name", trackName)
@@ -110,9 +158,12 @@ object LrcLibClient {
         if (artistName.isNotBlank()) {
             urlBuilder.addQueryParameter("artist_name", artistName)
         }
+        return runSearch(urlBuilder.build())
+    }
 
+    private fun runSearch(url: HttpUrl): List<LrcLibResponse> {
         val request = Request.Builder()
-            .url(urlBuilder.build())
+            .url(url)
             .header("User-Agent", USER_AGENT)
             .build()
 

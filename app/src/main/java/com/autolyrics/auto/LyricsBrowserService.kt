@@ -34,11 +34,14 @@ class LyricsBrowserService : MediaBrowserServiceCompat() {
     private var displayedCurrentIdx = -1
     private var displayedStatus: LyricsStatus? = null
     private var displayedTrackTitle: String? = null
-    private var lastSubtitleText: String? = null
     private var lastAlbumArt: Bitmap? = null
 
     private var aaKaraokeEnabled = true
     private var aaOffsetMs = 0L
+    private var aaCardLyrics = true
+    private var aaHideArt = false
+    private var lastMetadataKey: List<Any?>? = null
+    private var lastQueueKey: List<Any?>? = null
 
     private var lastKaraokeLineIdx = -1
     private var lastKaraokeWordIdx = -1
@@ -54,6 +57,14 @@ class LyricsBrowserService : MediaBrowserServiceCompat() {
                 "aa_offset_ms" -> {
                     aaOffsetMs = sp.getLong(key, 0L)
                     forceRefresh()
+                }
+                "aa_card_lyrics" -> {
+                    aaCardLyrics = sp.getBoolean(key, true)
+                    updateMediaSession(mediaTracker.state.value)
+                }
+                "aa_hide_art" -> {
+                    aaHideArt = sp.getBoolean(key, false)
+                    updateMediaSession(mediaTracker.state.value)
                 }
             }
         }
@@ -72,6 +83,10 @@ class LyricsBrowserService : MediaBrowserServiceCompat() {
         private const val SUBTITLE_KARAOKE_WINDOW_MS = 300L
         private const val SESSION_REFRESH_MS = 1500L
         private const val PLAIN_LOOP_DELAY_MS = 2000L
+        private const val CARD_CHUNK_CHARS = 34
+        private const val CARD_MAX_CHUNKS = 3
+        private const val CARD_MIN_CHUNK_MS = 1000L
+        private const val QUEUE_LINES_AFTER = 3
     }
 
     override fun onCreate() {
@@ -81,6 +96,8 @@ class LyricsBrowserService : MediaBrowserServiceCompat() {
         val prefs = getSharedPreferences("auto_lyrics_prefs", MODE_PRIVATE)
         aaKaraokeEnabled = prefs.getBoolean("aa_karaoke_enabled", true)
         aaOffsetMs = prefs.getLong("aa_offset_ms", 0L)
+        aaCardLyrics = prefs.getBoolean("aa_card_lyrics", true)
+        aaHideArt = prefs.getBoolean("aa_hide_art", false)
         prefs.registerOnSharedPreferenceChangeListener(prefsListener)
 
         mediaSession = MediaSessionCompat(this, "AutoLyrics").apply {
@@ -490,7 +507,7 @@ class LyricsBrowserService : MediaBrowserServiceCompat() {
         }
 
         val art = state.albumArt ?: lastAlbumArt
-        if (art != null) {
+        if (art != null && !aaHideArt) {
             metaBuilder.putBitmap(MediaMetadataCompat.METADATA_KEY_ALBUM_ART, art)
             lastAlbumArt = art
         }
@@ -498,27 +515,126 @@ class LyricsBrowserService : MediaBrowserServiceCompat() {
         return metaBuilder
     }
 
+    // --- Small card next to the navigator: only two short rows are visible ---
+
+    private fun splitBalanced(text: String, parts: Int): List<String> {
+        val words = text.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }
+        if (parts <= 1 || words.size < parts) return List(parts.coerceAtLeast(1)) { text.trim() }
+        val total = words.sumOf { it.length + 1 }
+        val rows = List(parts) { StringBuilder() }
+        var used = 0
+        for (word in words) {
+            val row = ((used + word.length / 2) * parts / total).coerceIn(0, parts - 1)
+            if (rows[row].isNotEmpty()) rows[row].append(' ')
+            rows[row].append(word)
+            used += word.length + 1
+        }
+        return rows.map { it.toString() }
+    }
+
+    /** Sung line on top; below it the translation or, without one, the next line. */
+    private fun getCardRows(state: LyricsState): Pair<String, String>? {
+        val lines = state.lines
+        if (lines.isEmpty()) return null
+        val posMs = getAaPositionMs()
+
+        val idx = when (state.status) {
+            LyricsStatus.FOUND -> findLineIndex(lines, posMs)
+            LyricsStatus.PLAIN_ONLY -> computeWindow(state).currentIdx
+            else -> -1
+        }
+        val line = lines.getOrNull(idx) ?: return null
+        val text = line.text.trim().ifBlank { "♪" }
+        val trans = state.translatedLines?.getOrNull(idx)?.trim()?.takeIf { it.isNotBlank() }
+        val next = lines.getOrNull(idx + 1)?.text?.trim().orEmpty()
+
+        if (state.status == LyricsStatus.PLAIN_ONLY) return text to (trans ?: next)
+
+        val endMs = lines.getOrNull(idx + 1)?.timeMs ?: (line.timeMs + 4000L)
+        val lengthMs = (endMs - line.timeMs).coerceIn(1L, 10_000L)
+        val longest = maxOf(text.length, trans?.length ?: 0)
+        val parts = ((longest + CARD_CHUNK_CHARS - 1) / CARD_CHUNK_CHARS)
+            .coerceAtMost((lengthMs / CARD_MIN_CHUNK_MS).toInt())
+            .coerceIn(1, CARD_MAX_CHUNKS)
+        val part = ((posMs - line.timeMs).coerceAtLeast(0L) * parts / lengthMs).toInt()
+            .coerceIn(0, parts - 1)
+
+        val top = splitBalanced(text, parts)[part]
+        val bottom = when {
+            trans != null -> splitBalanced(trans, parts)[part]
+            next.isNotBlank() -> "› $next"
+            else -> ""
+        }
+        return top to bottom
+    }
+
+    private fun publishMetadata(state: LyricsState) {
+        val track = state.track
+        val card = if (aaCardLyrics) getCardRows(state) else null
+        val subtitle = card?.second ?: getSubtitleText(state)
+        val art = if (aaHideArt) null else state.albumArt ?: lastAlbumArt
+
+        val key = listOf(track, card?.first, subtitle, art)
+        if (key == lastMetadataKey) return
+        lastMetadataKey = key
+
+        val builder = buildBaseMetadata(state)
+        if (card != null) {
+            builder.putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_TITLE, card.first)
+            if (track != null) {
+                builder.putString(
+                    MediaMetadataCompat.METADATA_KEY_DISPLAY_DESCRIPTION,
+                    "${track.title} — ${track.artist}"
+                )
+            }
+        }
+        if (subtitle.isNotBlank()) {
+            builder.putString(MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE, subtitle)
+        }
+        mediaSession.setMetadata(builder.build())
+    }
+
+    // --- Lyrics as the "queue": opens the list with one tap from the player screen ---
+
+    private fun publishQueue(state: LyricsState) {
+        val lines = state.lines
+        if (state.status != LyricsStatus.FOUND || lines.isEmpty()) {
+            if (lastQueueKey != null) {
+                lastQueueKey = null
+                mediaSession.setQueue(null)
+            }
+            return
+        }
+        val current = findLineIndex(lines, getAaPositionMs()).coerceAtLeast(0)
+        val key = listOf(state.track, current, lines, state.translatedLines)
+        if (key == lastQueueKey) return
+        lastQueueKey = key
+
+        val from = maxOf(0, current - 1)
+        val to = minOf(lines.size - 1, current + QUEUE_LINES_AFTER)
+        val items = (from..to).map { i ->
+            val prefix = if (i == current) "▶  " else ""
+            val description = MediaDescriptionCompat.Builder()
+                .setMediaId("line_$i")
+                .setTitle(prefix + lines[i].text.ifBlank { "♪" })
+                .setSubtitle(state.translatedLines?.getOrNull(i).orEmpty())
+                .build()
+            MediaSessionCompat.QueueItem(description, i.toLong())
+        }
+        mediaSession.setQueueTitle("Lyrics")
+        mediaSession.setQueue(items)
+    }
+
     private fun updateMediaSession(state: LyricsState) {
         val trackChanged = state.track?.title != displayedTrackTitle
         if (trackChanged) {
             mediaSession.isActive = true
-            lastSubtitleText = null
             lastAlbumArt = null
             resetKaraokeState()
         }
 
-        val metaBuilder = buildBaseMetadata(state)
-
-        val subtitleText = getSubtitleText(state)
-        if (subtitleText.isNotBlank()) {
-            metaBuilder.putString(
-                MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE,
-                subtitleText
-            )
-        }
-        lastSubtitleText = subtitleText
-
-        mediaSession.setMetadata(metaBuilder.build())
+        publishMetadata(state)
+        publishQueue(state)
         mediaSession.setPlaybackState(buildPlaybackState(state))
     }
 
@@ -527,19 +643,13 @@ class LyricsBrowserService : MediaBrowserServiceCompat() {
         if (!state.isPlaying) return
         if (state.status != LyricsStatus.FOUND && state.status != LyricsStatus.PLAIN_ONLY) return
 
-        val subtitleText = getSubtitleText(state)
-        if (subtitleText == lastSubtitleText) return
-        lastSubtitleText = subtitleText
-
-        val metaBuilder = buildBaseMetadata(state)
-        if (subtitleText.isNotBlank()) {
-            metaBuilder.putString(
-                MediaMetadataCompat.METADATA_KEY_DISPLAY_SUBTITLE,
-                subtitleText
-            )
+        val before = lastMetadataKey
+        val queueBefore = lastQueueKey
+        publishMetadata(state)
+        publishQueue(state)
+        if (lastMetadataKey != before || lastQueueKey != queueBefore) {
+            mediaSession.setPlaybackState(buildPlaybackState(state))
         }
-        mediaSession.setMetadata(metaBuilder.build())
-        mediaSession.setPlaybackState(buildPlaybackState(state))
     }
 
     private fun buildPlaybackState(state: LyricsState): PlaybackStateCompat {
@@ -565,7 +675,15 @@ class LyricsBrowserService : MediaBrowserServiceCompat() {
                 PlaybackStateCompat.ACTION_SKIP_TO_NEXT or
                 PlaybackStateCompat.ACTION_SKIP_TO_PREVIOUS or
                 PlaybackStateCompat.ACTION_PLAY_PAUSE or
-                PlaybackStateCompat.ACTION_SEEK_TO
+                PlaybackStateCompat.ACTION_SEEK_TO or
+                PlaybackStateCompat.ACTION_SKIP_TO_QUEUE_ITEM
+            )
+            .setActiveQueueItemId(
+                if (state.status == LyricsStatus.FOUND && state.lines.isNotEmpty()) {
+                    findLineIndex(state.lines, getAaPositionMs()).coerceAtLeast(0).toLong()
+                } else {
+                    MediaSessionCompat.QueueItem.UNKNOWN_ID.toLong()
+                }
             )
             .build()
     }
@@ -698,6 +816,10 @@ class LyricsBrowserService : MediaBrowserServiceCompat() {
 
         override fun onStop() {
             getActiveMediaController()?.transportControls?.stop()
+        }
+
+        override fun onSkipToQueueItem(id: Long) {
+            onPlayFromMediaId("line_$id", null)
         }
 
         override fun onSeekTo(pos: Long) {

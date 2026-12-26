@@ -16,23 +16,36 @@ data class TranslationResult(
 
 object LyricsTranslator {
 
-    suspend fun translateLines(lines: List<LyricLine>): TranslationResult? {
+    const val DEFAULT_TARGET = "it"
+
+    /** Languages offered in the settings: tag to name. */
+    val TARGETS = listOf(
+        "it" to "Italiano",
+        "en" to "English",
+        "es" to "Español",
+        "fr" to "Français",
+        "de" to "Deutsch",
+        "pt" to "Português"
+    )
+
+    suspend fun translateLines(lines: List<LyricLine>, target: String = DEFAULT_TARGET): TranslationResult? {
         val sampleText = lines
             .map { it.text }
             .filter { it.isNotBlank() && it != "♪" }
-            .take(5)
+            .take(15)
             .joinToString("\n")
 
         if (sampleText.isBlank()) return null
 
         val langCode = detectLanguage(sampleText) ?: return null
-        if (langCode == "en" || langCode == "und") return null
+        if (langCode == target || langCode == "und") return null
 
         val mlLang = TranslateLanguage.fromLanguageTag(langCode) ?: return null
+        val mlTarget = TranslateLanguage.fromLanguageTag(target) ?: return null
 
         val options = TranslatorOptions.Builder()
             .setSourceLanguage(mlLang)
-            .setTargetLanguage(TranslateLanguage.ENGLISH)
+            .setTargetLanguage(mlTarget)
             .build()
         val translator = Translation.getClient(options)
 

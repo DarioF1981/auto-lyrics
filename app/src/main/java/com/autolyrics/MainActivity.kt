@@ -26,10 +26,12 @@ import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
 import androidx.appcompat.widget.SwitchCompat
+import androidx.appcompat.app.AlertDialog
 import androidx.appcompat.app.AppCompatActivity
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.lifecycleScope
 import androidx.lifecycle.repeatOnLifecycle
+import com.autolyrics.lyrics.LyricsTranslator
 import com.autolyrics.media.MediaListenerService
 import com.autolyrics.media.MediaTracker
 import com.autolyrics.model.AlbumColors
@@ -190,6 +192,43 @@ class MainActivity : AppCompatActivity() {
         switchTranslation.isChecked = prefs.getBoolean("translation_enabled", true)
         switchTranslation.setOnCheckedChangeListener { _, isChecked ->
             prefs.edit().putBoolean("translation_enabled", isChecked).apply()
+            mediaTracker.refreshTranslation()
+        }
+
+        val btnLanguage = findViewById<Button>(R.id.btn_translation_target)
+        fun currentTarget() =
+            prefs.getString("translation_target", null) ?: LyricsTranslator.DEFAULT_TARGET
+        fun showTarget() {
+            btnLanguage.text = LyricsTranslator.TARGETS.firstOrNull { it.first == currentTarget() }?.second
+        }
+        showTarget()
+        btnLanguage.setOnClickListener {
+            val targets = LyricsTranslator.TARGETS
+            AlertDialog.Builder(this)
+                .setTitle("Translate into")
+                .setSingleChoiceItems(
+                    targets.map { it.second }.toTypedArray(),
+                    targets.indexOfFirst { it.first == currentTarget() }
+                ) { dialog, which ->
+                    prefs.edit().putString("translation_target", targets[which].first).apply()
+                    showTarget()
+                    mediaTracker.refreshTranslation()
+                    dialog.dismiss()
+                }
+                .show()
+        }
+
+        findViewById<SwitchCompat>(R.id.switch_aa_card_lyrics).apply {
+            isChecked = prefs.getBoolean("aa_card_lyrics", true)
+            setOnCheckedChangeListener { _, isChecked ->
+                prefs.edit().putBoolean("aa_card_lyrics", isChecked).apply()
+            }
+        }
+        findViewById<SwitchCompat>(R.id.switch_aa_hide_art).apply {
+            isChecked = prefs.getBoolean("aa_hide_art", false)
+            setOnCheckedChangeListener { _, isChecked ->
+                prefs.edit().putBoolean("aa_hide_art", isChecked).apply()
+            }
         }
 
         findViewById<Button>(R.id.btn_aa_delay_minus).setOnClickListener {

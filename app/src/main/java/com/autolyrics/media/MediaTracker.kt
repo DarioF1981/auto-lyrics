@@ -284,7 +284,7 @@ class MediaTracker private constructor(context: Context) {
                     }
                 }
 
-                val result = fetchFromSyncLrc(track) ?: fetchFromLrcLib(track)
+                val result = fetchBest(track)
 
                 withContext(Dispatchers.Main) {
                     if (_state.value.track != track) return@withContext
@@ -353,7 +353,7 @@ class MediaTracker private constructor(context: Context) {
                     if (lyricsCache.get(title, artist) != null) return@launch
 
                     val nextTrack = TrackInfo(title, artist, "", 0)
-                    val result = fetchFromSyncLrc(nextTrack) ?: fetchFromLrcLib(nextTrack)
+                    val result = fetchBest(nextTrack)
                     if (result != null) {
                         lyricsCache.put(title, artist, result.lines, result.status, result.source)
                     }
@@ -370,6 +370,37 @@ class MediaTracker private constructor(context: Context) {
         val status: LyricsStatus,
         val source: String
     )
+
+    /** Synced lyrics from any source win; plain text is only a fallback. */
+    private suspend fun fetchBest(track: TrackInfo): FetchResult? {
+        var plain: FetchResult? = null
+        val variants = MetadataCleaner.searchVariants(track.title, track.artist)
+        val durationSec = if (track.durationMs > 0) (track.durationMs / 1000).toInt() else 0
+
+        val sources = listOf<() -> FetchResult?>(
+            { fetchFromSyncLrc(track) },
+            { fetchFromLrcLib(track) },
+            {
+                try {
+                    LrcLibClient.searchLoosely(variants, durationSec)?.let { toFetchResult(it) }
+                } catch (_: Exception) {
+                    null
+                }
+            },
+            {
+                val (title, artist) = variants.last()
+                if (variants.size > 1) fetchFromSyncLrc(track.copy(title = title, artist = artist))
+                else null
+            }
+        )
+        for (source in sources) {
+            currentCoroutineContext().ensureActive()
+            val result = source() ?: continue
+            if (result.status == LyricsStatus.FOUND) return result
+            if (plain == null) plain = result
+        }
+        return plain
+    }
 
     private fun fetchFromSyncLrc(track: TrackInfo): FetchResult? {
         val result = try {
@@ -415,6 +446,10 @@ class MediaTracker private constructor(context: Context) {
             null
         } ?: return null
 
+        return toFetchResult(result)
+    }
+
+    private fun toFetchResult(result: LrcLibClient.LrcLibResponse): FetchResult? {
         if (result.syncedLyrics != null) {
             val lines = LrcParser.parse(result.syncedLyrics)
             val hasRealText = lines.any { it.text != "♪" && it.text.isNotBlank() }
@@ -431,12 +466,22 @@ class MediaTracker private constructor(context: Context) {
         return null
     }
 
+    /** Applies a change of the translation settings to the song that is playing. */
+    fun refreshTranslation() {
+        translationJob?.cancel()
+        val current = _state.value
+        _state.value = current.copy(translatedLines = null, detectedLanguage = null)
+        val track = current.track ?: return
+        if (current.lines.isNotEmpty()) translateIfNeeded(current.lines, track)
+    }
+
     private fun translateIfNeeded(lines: List<LyricLine>, track: TrackInfo) {
         if (!prefs.getBoolean("translation_enabled", true)) return
+        val target = prefs.getString("translation_target", null) ?: LyricsTranslator.DEFAULT_TARGET
         translationJob?.cancel()
         translationJob = scope.launch(Dispatchers.IO) {
             try {
-                val result = LyricsTranslator.translateLines(lines) ?: return@launch
+                val result = LyricsTranslator.translateLines(lines, target) ?: return@launch
                 withContext(Dispatchers.Main) {
                     if (_state.value.track == track) {
                         _state.value = _state.value.copy(
